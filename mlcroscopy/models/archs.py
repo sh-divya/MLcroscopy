@@ -489,37 +489,53 @@ class ScopyClassic(nn.Module):
         super().__init__()
         self.act = nn.ReLU
 
-        self.micro_block = conv_block(
-            3,
-            micro_kwargs["kernel"],
-            micro_kwargs["layers"],
-            micro_kwargs["down"],
-            self.act,
-            batch_norm,
-            droprate,
-        )
-        self.micro_block = nn.Sequential(*self.micro_block)
-        self.xrf_block = conv_block(
-            4,
-            xrf_kwargs["kernel"],
-            xrf_kwargs["layers"],
-            xrf_kwargs["down"],
-            self.act,
-            batch_norm,
-            droprate,
-        )
-        self.xrf_block = nn.Sequential(*self.xrf_block)
+        self.micro_use = micro_kwargs.get("use", "train")
+        self.xrf_use = xrf_kwargs.get("use", "train")
+
+        if self.micro_use in ["train", "use"]:
+            self.micro_block = conv_block(
+                3,
+                micro_kwargs["kernel"],
+                micro_kwargs["layers"],
+                micro_kwargs["down"],
+                self.act,
+                batch_norm,
+                droprate,
+            )
+            self.micro_block = nn.Sequential(*self.micro_block)
+            micro_dim_mult = 1
+        elif self.micro_use in ["skip"]:
+            micro_dim_mult = 0
+
+        if self.xrf_use in ["train", "zeros"]:
+            self.xrf_block = conv_block(
+                4,
+                xrf_kwargs["kernel"],
+                xrf_kwargs["layers"],
+                xrf_kwargs["down"],
+                self.act,
+                batch_norm,
+                droprate,
+            )
+            self.xrf_block = nn.Sequential(*self.xrf_block)
+            xrf_dim_mult = 1
+        elif self.xrf_use in ["skip"]:
+            xrf_dim_mult = 0
 
         if merge == "flatten":
             self.merge = [nn.Identity()]
-            self.final_dim = (micro_kwargs["final_dim"] ** 2) * micro_kwargs["layers"][
-                -1
-            ] + (xrf_kwargs["final_dim"] ** 2) * xrf_kwargs["layers"][-1]
+            self.micro_dim = (micro_kwargs["final_dim"] ** 2) * micro_kwargs["layers"][-1]
+            self.xrf_dim = (xrf_kwargs["final_dim"] ** 2) * xrf_kwargs["layers"][-1]
         elif merge == "global":
             self.merge = [nn.AdaptiveAvgPool2d(1)]
-            self.final_dim = micro_kwargs["layers"][-1] + xrf_kwargs["layers"][-1]
+            self.micro_dim = micro_kwargs["layers"][-1]
+            self.xrf_dim = xrf_kwargs["layers"][-1]
         else:
             raise KeyError("Merge technique hasn't been specified")
+
+        self.micro_dim = self.micro_dim * micro_dim_mult
+        self.xrf_dim = self.xrf_dim * xrf_dim_mult
+        self.final_dim = self.micro_dim + self.xrf_dim
         self.merge.append(nn.Flatten())
         self.merge = nn.Sequential(*self.merge)
 
@@ -548,14 +564,28 @@ class ScopyClassic(nn.Module):
         self.final_layer = nn.Linear(self.final_hidden, 2)
 
     def get_micro_embed(self, micro_x):
-        micro_h = self.micro_block(micro_x)
-        micro_h = self.merge(micro_h)
+        if self.micro_use == "train":
+            micro_h = self.micro_block(micro_x)
+            micro_h = self.merge(micro_h)
+        elif self.micro_use == "zeros":
+            micro_h = zeros_like_embedding(micro_x, self.micro_dim)
+        elif self.micro_use == "skip":
+            micro_h = None
+        else:
+            raise ValueError(f"Unknown micro use mode: {self.micro_use}")
 
         return micro_h
 
     def get_xrf_embed(self, xrf_x):
-        xrf_h = self.xrf_block(xrf_x)
-        xrf_h = self.merge(xrf_h)
+        if self.xrf_use == "train":
+            xrf_h = self.xrf_block(xrf_x)
+            xrf_h = self.merge(xrf_h)
+        elif self.xrf_use == "zeros":
+            xrf_h = zeros_like_embedding(xrf_x, self.xrf_dim)
+        elif self.xrf_use == "skip":
+            xrf_h = None
+        else:
+            raise ValueError(f"Unknown XRF use mode: {self.xrf_use}")
 
         return xrf_h
 
@@ -568,14 +598,21 @@ class ScopyClassic(nn.Module):
             expt_h = self.get_expt_embed(expt_h)
         else:
             micro_h, xrf_h = x
+        
+        h = []
 
         micro_h = self.get_micro_embed(micro_h)
+        if micro_h is not None:
+            h.append(micro_h)
+
         xrf_h = self.get_xrf_embed(xrf_h)
+        if xrf_h is not None:
+            h.append(xrf_h)
 
-        h = torch.concat([micro_h, xrf_h], 1)
         if self.expt_kwargs["do"]:
-            h = torch.concat([h, expt_h], 1)
+            h = h.append(exp_h)
 
+        h = torch.concat(h, 1)
         h = self.pred_block(h)
 
         return self.final_layer(h)
